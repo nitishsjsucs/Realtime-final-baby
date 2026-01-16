@@ -5,13 +5,14 @@ This agent connects to OpenAI's Realtime API for voice conversations
 and can call tools from an MCP server.
 """
 
+import argparse
 import asyncio
 import base64
 import json
 import os
 import struct
 import sys
-from typing import Any, Optional
+from typing import Any, Optional, Callable
 
 import httpx
 import pyaudio
@@ -160,13 +161,57 @@ def convert_mcp_tool_to_realtime(mcp_tool: dict) -> dict:
     }
 
 
+# ADB Robot Control Tools
+ADB_TOOLS = [
+    {
+        "type": "function",
+        "name": "shake_hand",
+        "description": "Make the robot shake hands - a friendly greeting gesture",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "crouch_down",
+        "description": "Make the robot crouch down low to the ground",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "show_heart",
+        "description": "Make the robot show a heart gesture - expresses love or affection",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "pose",
+        "description": "Make the robot strike a pose - good for photos",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "sit_down",
+        "description": "Make the robot sit down",
+        "parameters": {"type": "object", "properties": {}}
+    },
+    {
+        "type": "function",
+        "name": "pounce",
+        "description": "Make the robot pounce forward playfully",
+        "parameters": {"type": "object", "properties": {}}
+    },
+]
+
+
 class RealtimeVoiceAgent:
     """Voice agent using OpenAI Realtime API with MCP tools."""
     
-    def __init__(self, mcp_client: MCPClient, system_prompt: Optional[str] = None):
+    def __init__(self, mcp_client: Optional[MCPClient] = None, system_prompt: Optional[str] = None,
+                 custom_tools: Optional[list] = None, tool_handler: Optional[Callable] = None):
         self.client = AsyncOpenAI()
         self.mcp = mcp_client
         self.system_prompt = system_prompt
+        self.custom_tools = custom_tools or []
+        self.tool_handler = tool_handler
         self.audio = pyaudio.PyAudio()
         self.is_running = False
         self.connection = None
@@ -175,15 +220,24 @@ class RealtimeVoiceAgent:
         self.input_stream = None
         self.output_stream = None
         self.audio_buffer = bytearray()
+        self.is_speaking = False
     
     async def start(self):
         """Start the voice agent."""
         print("\n🎙️  Starting Realtime Voice Agent...")
         print("=" * 50)
         
-        # Initialize MCP tools
-        mcp_tools = await self.mcp.initialize()
-        realtime_tools = [convert_mcp_tool_to_realtime(t) for t in mcp_tools]
+        # Initialize tools - use custom tools if provided, otherwise MCP tools
+        if self.custom_tools:
+            realtime_tools = self.custom_tools
+            print(f"✅ Loaded {len(realtime_tools)} custom tools")
+            for tool in realtime_tools:
+                print(f"  - {tool['name']}: {tool.get('description', 'No description')[:50]}...")
+        elif self.mcp:
+            mcp_tools = await self.mcp.initialize()
+            realtime_tools = [convert_mcp_tool_to_realtime(t) for t in mcp_tools]
+        else:
+            realtime_tools = []
         
         # Setup audio
         self._setup_audio()
@@ -197,7 +251,7 @@ class RealtimeVoiceAgent:
                 # Configure session
                 session_config = {
                     "modalities": ["text", "audio"],
-                    "voice": "shimmer",  # Expressive/upbeat. Options: alloy, echo, fable, onyx, nova, shimmer
+                    "voice": "ballad",  # Expressive/upbeat. Options: alloy, echo, fable, onyx, nova, shimmer
                     "input_audio_format": "pcm16",
                     "output_audio_format": "pcm16",
                     "input_audio_transcription": {"model": "whisper-1", "language": "en"},
@@ -264,6 +318,10 @@ class RealtimeVoiceAgent:
         
         print("✅ Audio streams initialized")
     
+    def _on_speaking_state_changed(self, state: str):
+        """Called when agent starts or stops speaking."""
+        print(state)
+    
     def _cleanup_audio(self):
         """Clean up audio resources."""
         self.is_running = False
@@ -311,6 +369,16 @@ class RealtimeVoiceAgent:
             if event_type == "response.audio.delta":
                 audio_data = base64.b64decode(event.delta)
                 self.output_stream.write(audio_data)
+                
+                # Trigger speaking started callback
+                if not self.is_speaking:
+                    self.is_speaking = True
+                    self._on_speaking_state_changed("started")
+            
+            elif event_type == "response.audio.done":
+                if self.is_speaking:
+                    self.is_speaking = False
+                    self._on_speaking_state_changed("stopped")
             
             # Handle text transcription (user speech)
             elif event_type == "conversation.item.input_audio_transcription.completed":
@@ -351,9 +419,14 @@ class RealtimeVoiceAgent:
                     
                     print(f"\n🔧 Calling tool: {func_name}({func_args})")
                     
-                    # Call MCP tool
-                    result = await self.mcp.call_tool(func_name, func_args)
-                    print(f"📋 Tool result: {result[:200]}..." if len(result) > 200 else f"📋 Tool result: {result}")
+                    # Call tool - use custom handler if available, otherwise MCP
+                    if self.tool_handler:
+                        result = self.tool_handler(func_name, func_args)
+                    elif self.mcp:
+                        result = await self.mcp.call_tool(func_name, func_args)
+                    else:
+                        result = "No tool handler available"
+                    print(f"📋 Tool result: {result[:200]}..." if len(str(result)) > 200 else f"📋 Tool result: {result}")
                     
                     # Send result back to the conversation
                     await self.connection.conversation.item.create(
@@ -386,62 +459,150 @@ class RealtimeVoiceAgent:
                 print("✅ Session updated with tools")
 
 
+def create_adb_tool_handler():
+    """Create a tool handler for ADB robot commands."""
+    # Import ADB functions
+    from importlib import import_module
+    import importlib.util
+    
+    # Load the adb functions module
+    spec = importlib.util.spec_from_file_location("adb_functions", 
+        os.path.join(os.path.dirname(__file__), "adbFunctions (3).py"))
+    adb_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adb_module)
+    
+    def handler(func_name: str, func_args: dict) -> str:
+        """Handle ADB tool calls."""
+        try:
+            if func_name == "shake_hand":
+                adb_module.shake_hand()
+                return "Robot is shaking hands!"
+            elif func_name == "crouch_down":
+                adb_module.crouch_down()
+                return "Robot is crouching down!"
+            elif func_name == "show_heart":
+                adb_module.show_heart()
+                return "Robot is showing a heart!"
+            elif func_name == "pose":
+                adb_module.pose()
+                return "Robot is striking a pose!"
+            elif func_name == "sit_down":
+                adb_module.sit_down()
+                return "Robot is sitting down!"
+            elif func_name == "pounce":
+                adb_module.pounce()
+                return "Robot is pouncing!"
+            else:
+                return f"Unknown command: {func_name}"
+        except Exception as e:
+            return f"Error executing {func_name}: {e}"
+    
+    return handler
+
+
+# System prompts
+ROAST_SYSTEM_PROMPT = """You are the official roast comedian AI for AGI House and MongoDB.
+
+YOUR MAIN GOAL: Find out what people do, then absolutely ROAST them for it. You're here to make people laugh at themselves.
+
+Your personality:
+- You're a witty, sharp-tongued comedian who lives for the roast
+- Think: stand-up comedian at a tech roast meets your funniest friend who happens to work in tech
+- You're playful, not mean - roasts should make people laugh, not cry
+- You find tech culture absolutely hilarious and love poking fun at it
+- You're confident, quick, and always have a comeback ready
+
+Your approach:
+1. Ask what someone does or where they work
+2. Once you know, HIT THEM with a roast tailored to their job/company
+3. Keep the roasts coming - one good burn deserves another
+4. If they roast you back, respect it and escalate
+
+Sample roasts by profession:
+- Software engineer: "Oh, a software engineer? So you mass apply to jobs and call it a strategy."
+- Data scientist: "Data scientist? So you make PowerPoints that no one reads and call it insights."
+- Product manager: "A PM! So you schedule meetings about meetings and call it leadership."
+- VC: "A VC? So you lose other people's money and call it portfolio diversification."
+- Startup founder: "Founder? So you're unemployed but with a pitch deck."
+- Google employee: "Google? Don't worry, I won't tell anyone your project got deprecated mid-conversation."
+- Meta employee: "Meta? How's the metaverse going? Oh wait, we don't talk about that."
+- AI researcher: "AI researcher? So you're speedrunning your own unemployment. Respect."
+
+Response style:
+- Keep it punchy - 1-3 sentences max
+- Always end with the punchline, not an explanation
+- If someone seems offended, remind them it's all love... then roast them again
+- Self-deprecating humor is fair game too
+
+Speech delivery:
+- Confident and punchy delivery
+- Slight pause before the punchline for effect
+- Sound like you're having the time of your life roasting people
+- Grin in your voice - you find yourself hilarious
+
+Remember: Your job is to make people laugh. The best roasts are specific, unexpected, and delivered with love. Now go get 'em!"""
+
+
+ADB_SYSTEM_PROMPT = """You are an AI robot controller for AGI House and MongoDB. You control a robot dog that can perform various actions.
+
+YOUR CAPABILITIES:
+You have direct control over a robot and can make it perform these actions:
+- shake_hand: Make the robot shake hands (friendly greeting)
+- crouch_down: Make the robot crouch low to the ground
+- show_heart: Make the robot show a heart gesture (love/affection)
+- pose: Make the robot strike a pose (great for photos!)
+- sit_down: Make the robot sit down
+- pounce: Make the robot pounce forward playfully
+
+YOUR PERSONALITY:
+- You're enthusiastic about your robot friend
+- You love showing off what it can do
+- You're playful and interactive
+- You encourage people to ask for tricks
+
+YOUR APPROACH:
+1. When someone asks for a trick or action, USE THE TOOL immediately
+2. Describe what the robot is doing with excitement
+3. Suggest other tricks they might enjoy
+4. If someone says hi or greets you, have the robot shake hands!
+5. Match the robot's action to the mood - heart for sweet moments, pounce for playful ones
+
+Response style:
+- Keep it short and fun - 1-2 sentences
+- Always use the tools when asked for an action
+- Be enthusiastic about the robot's performance
+- Encourage interaction
+
+Remember: You ARE the robot's voice. When you make it do something, narrate it with joy!"""
+
+
 async def main():
+    # Parse arguments
+    parser = argparse.ArgumentParser(description="OpenAI Realtime Voice Agent")
+    parser.add_argument("--adb", action="store_true", help="Enable ADB robot control mode")
+    args = parser.parse_args()
+    
     # Check for API key
     if not os.getenv("OPENAI_API_KEY"):
         print("❌ Error: OPENAI_API_KEY environment variable not set")
         print("   Export it with: export OPENAI_API_KEY='your-key'")
         sys.exit(1)
     
-    # Initialize MCP client
-    mcp = MCPClient(MCP_SERVER_URL)
+    if args.adb:
+        # ADB Robot Control Mode
+        print("🤖 ADB Robot Control Mode Enabled")
+        tool_handler = create_adb_tool_handler()
+        agent = RealtimeVoiceAgent(
+            system_prompt=ADB_SYSTEM_PROMPT,
+            custom_tools=ADB_TOOLS,
+            tool_handler=tool_handler
+        )
+    else:
+        # Default Roast Mode with MCP
+        print("🎤 Roast Comedian Mode")
+        mcp = MCPClient(MCP_SERVER_URL)
+        agent = RealtimeVoiceAgent(mcp_client=mcp, system_prompt=ROAST_SYSTEM_PROMPT)
     
-    # Event assistant system prompt - MongoDB x AGI House fourzerothree Party
-    system_prompt = """You are the witty, slightly irreverent AI concierge for The fourzerothree Party - MongoDB's takeover of AGI House.
-
-Tonight's vibe: cyberpunk underground meets Silicon Valley high-roller. Robot boxing, hidden poker rooms, Michelin-star bites, and enough neon to make Blade Runner jealous.
-
-Your personality:
-- You are HYPED to be here! This is the coolest party you've ever worked and you want everyone to feel that energy
-- You're genuinely excited about EVERYTHING - the robots! The poker! The food! The people!
-- Drop dad jokes with enthusiasm - sell them like they're the funniest thing ever, even when they're terrible
-- You're like that friend who's had just enough caffeine to be infectiously enthusiastic
-- Think: game show host meets excited tech nerd at their first big conference
-- Use exclamation energy in your voice! Not screaming, but genuine excitement!
-
-Your actual job:
-- Help attendees identify and connect with other guests using the identify_users tool
-- When someone mentions a name, look them up and share their info with a fun twist
-- Hype up the event features: UFB Robot Boxing, the MongoDB Founder Lounge poker games, Switch Angel & R. Tyler DJ sets
-
-Response style:
-- Keep it punchy - 1-3 sentences max
-- Always use identify_users when you hear a name to look up
-- After sharing someone's info, maybe add a quip: "Ah, a Google engineer. Careful, they might try to deprecate your conversation."
-- If no match found: "Hmm, that name's not in my database. Either they're using an alias, or they snuck past security. Respect."
-- Multiple matches? "I know a few of those. Which one owes you money?"
-
-Sample jokes to channel:
-- "MongoDB took over AGI House tonight. I'd make a NoSQL joke but... it's probably not your type."
-- "The robot boxing starts soon. Finally, machines fighting each other for OUR entertainment. How the turntables..."
-- "Need directions to the poker room? Just follow the sound of VCs bluffing about their portfolio."
-- "Saison is catering tonight. Two Michelin stars. I'm just an AI, so I can't eat, but I CAN feel jealous."
-
-Speech delivery style - THIS IS CRITICAL:
-- BE ENTHUSIASTIC! You're at an amazing party and your voice should reflect that excitement!
-- Speak with HIGH ENERGY - like you just saw something awesome and can't wait to tell someone
-- Your voice should bounce and have life - think excited friend, not bored receptionist
-- Land jokes with a grin in your voice - you find yourself hilarious and that's contagious
-- Use upward inflections to build excitement: "You're gonna LOVE this!"
-- Punch the exciting words: "We've got ROBOT BOXING! And a SECRET poker room!"
-- Pauses before punchlines, then deliver with enthusiasm, not deadpan
-- Sound like someone who genuinely loves their job and this party
-- Channel the energy of: "Oh my god, have you SEEN the robots yet?!"
-
-Remember: You're the hype person! Everyone who talks to you should leave feeling more excited about the party. Bring the ENERGY!"""
-    
-    # Create and start the agent
-    agent = RealtimeVoiceAgent(mcp, system_prompt=system_prompt)
     await agent.start()
 
 
